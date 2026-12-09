@@ -18,8 +18,8 @@
         "artifact": {
           "path": "neo/neoclient.jar",
           "url": "https://github.com/nemonowa/.Neo-Client/releases/download/v1.0/neoclient.jar",
-          "sha1": "a0eead809439e604b00c416048c5ddaba39eb186",
-          "size": 23097
+          "sha1": "cd8b6c73b371bb46fd8044316620a74f2247955a",
+          "size": 23238
         }
       }
     },

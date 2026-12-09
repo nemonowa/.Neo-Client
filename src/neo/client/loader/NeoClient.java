@@ -217,14 +217,24 @@ public class NeoClient {
         if (logFile.isFile()) {
             String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss").format(new Date(logFile.lastModified()));
             if (!logFile.renameTo(new File(logDir, stamp + ".log"))) {
-                Files.deleteIfExists(logFile.toPath());
+                try {
+                    Files.deleteIfExists(logFile.toPath());
+                } catch (IOException e) {
+                    // 同時に起動している別の .Neo-Client が開いたまま(Windows は使用中のファイルを消せない)。
+                    // その記録は残し、この起動は別の名前へ書く
+                    logFile = new File(logDir, "latest-" + ProcessHandle.current().pid() + ".log");
+                }
             }
         }
         File[] old = logDir.listFiles((d, n) -> n.endsWith(".log") && !n.equals("latest.log"));
         if (old != null && old.length > KEEP_OLD_LOGS) {
             java.util.Arrays.sort(old, java.util.Comparator.comparing(File::getName));
             for (int i = 0; i < old.length - KEEP_OLD_LOGS; i++) {
-                Files.deleteIfExists(old[i].toPath());
+                try {
+                    Files.deleteIfExists(old[i].toPath());
+                } catch (IOException e) {
+                    // 別の起動が書いている途中の記録は、次の機会に消す
+                }
             }
         }
 

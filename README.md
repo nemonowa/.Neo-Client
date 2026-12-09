@@ -117,7 +117,7 @@ java -Dtest.root=<空のフォルダ> -cp out neo.client.loader.NeoClientTester
 | 🔒 安全 | 取得先は Modrinth と NeoMods のリリースだけ・SHA-512 / SHA-256 で検証・大きすぎるファイルは入れない |
 | ☕ Java | Java 25 未満で起動すると警告を出す |
 | 🗂️ フォルダ | セーブ・`options.txt`・`mods`・リソースパックは `%APPDATA%\.minecraft\versions\.Neo-Client\` に保存。音などのアセットとライブラリは通常の Minecraft と共有 |
-| 📝 ログ | `versions/.Neo-Client/neoclient_logs/` に保存（最新は `latest.log`） |
+| 📝 ログ | `versions/.Neo-Client/neoclient_logs/` に保存（最新は `latest.log`。2つ同時に起動した時、後の方は `latest-<番号>.log`） |
 
 ---
 
