@@ -41,15 +41,18 @@ public class NeoClient {
         File gameDir = selectGameDir(resolveGameDir(args));
         args = withGameDir(args, gameDir);
 
-        setupLogCapture(gameDir);
+        // ログと自己更新は、ランチャーでゲームのフォルダを別の場所にしていても、本当の versions/.Neo-Client で行う
+        File clientDir = clientDir(gameDir);
+        // ログと初回の印はゲームに必須ではないので、書けなくても警告だけで起動を続ける
+        startLogCapture(clientDir);
 
-        if (checkFirstRun(gameDir)) {
+        if (markFirstRun(gameDir)) {
             printFirstRunGuide(gameDir);
         }
 
         // 最新のリリースのバージョンJSONが手元と違えば書き換える(次の起動でランチャーが新しい neoclient.jar を取る)。
         // 今回の起動には関係しないので、ゲームの起動を待たせないよう裏で行う
-        Thread jsonUpdate = new Thread(() -> ModSetup.updateVersionJson(versionDir(gameDir)), "neoclient-json-update");
+        Thread jsonUpdate = new Thread(() -> ModSetup.updateVersionJson(clientDir), "neoclient-json-update");
         jsonUpdate.setDaemon(true);
         jsonUpdate.start();
 
@@ -57,6 +60,10 @@ public class NeoClient {
 
         System.out.println("[" + CLIENT_NAME + "] 対象: Minecraft " + TARGET_MC_VERSION
                 + " / 実行中のJava: " + Runtime.version());
+        // Minecraft 本体のログ(logs/latest.log)の置き場所を実機で確かめるための記録。
+        // 本体のログ設定は作業フォルダからの相対パスなので、作業フォルダがゲームのフォルダと違えば、そちらに出る
+        System.out.println("[" + CLIENT_NAME + "] ゲームのフォルダ: " + gameDir.getAbsolutePath()
+                + " / 作業フォルダ: " + new File("").getAbsolutePath());
         // 前提(バニラ本体・Fabric)の確認。足りなければここで案内を出して終了する
         String entry = selectEntryClass();
 
@@ -66,8 +73,8 @@ public class NeoClient {
         if (FABRIC_MAIN_CLASS.equals(entry)) {
             try {
                 if (!ModSetup.ensure(gameDir, TARGET_MC_VERSION)) {
-                    System.err.println("[" + CLIENT_NAME + "] 警告: 一部のMODを導入できませんでした。"
-                            + "Irisが必要とするSodiumなどが無いと、Fabricが起動時にエラーを出します。");
+                    System.err.println("[" + CLIENT_NAME + "] 警告: 一部のMODを導入できなかったか、同じMODが2つあります(上の警告を参照)。"
+                            + "Irisが必要とするSodiumなどが無かったり、同じMODが2つあったりすると、Fabricが起動時にエラーを出します。");
                 }
             } catch (Throwable t) {
                 System.err.println("[" + CLIENT_NAME + "] 警告: MOD導入処理で例外: " + t);
@@ -160,6 +167,36 @@ public class NeoClient {
         return isVersionDir(gameDir) ? gameDir : new File(new File(gameDir, "versions"), CLIENT_NAME);
     }
 
+    /**
+     * 本当の versions/.Neo-Client(.Neo-Client.json がある所)。neoclient.jar の場所
+     * (<.minecraft>/libraries/neo/neoclient.jar)から求める。分からなければ versionDir(gameDir)。
+     */
+    static File clientDir(File gameDir) {
+        return clientDir(ownJar(), gameDir);
+    }
+
+    static File clientDir(File jar, File gameDir) {
+        if (jar != null && jar.isFile()) {
+            File neo = jar.getAbsoluteFile().getParentFile();
+            File libraries = neo == null ? null : neo.getParentFile();
+            File mc = libraries == null ? null : libraries.getParentFile();
+            if (mc != null && "neo".equals(neo.getName()) && "libraries".equals(libraries.getName())) {
+                File own = new File(new File(mc, "versions"), CLIENT_NAME);
+                if (own.isDirectory()) return own;
+            }
+        }
+        return versionDir(gameDir);
+    }
+
+    private static File ownJar() {
+        try {
+            java.security.CodeSource cs = NeoClient.class.getProtectionDomain().getCodeSource();
+            return cs == null ? null : new File(cs.getLocation().toURI());
+        } catch (Exception | LinkageError e) {
+            return null;
+        }
+    }
+
     private static boolean isVersionDir(File dir) {
         File parent = dir.getAbsoluteFile().getParentFile();
         return CLIENT_NAME.equals(dir.getName()) && parent != null && "versions".equals(parent.getName());
@@ -172,6 +209,27 @@ public class NeoClient {
             }
         }
         return new File(System.getProperty("user.dir"));
+    }
+
+    /** ログファイルへの保存を始める。できなければ警告してコンソールだけにし、false を返す */
+    static boolean startLogCapture(File clientDir) {
+        try {
+            setupLogCapture(clientDir);
+            return true;
+        } catch (IOException | RuntimeException e) {
+            System.err.println("[" + CLIENT_NAME + "] 警告: ログファイルを作れないため、ログはコンソールにだけ出します (" + e + ")");
+            return false;
+        }
+    }
+
+    /** 初回なら印を書いて true。印を書けなければ警告して false(案内は出さない) */
+    static boolean markFirstRun(File gameDir) {
+        try {
+            return checkFirstRun(gameDir);
+        } catch (IOException | RuntimeException e) {
+            System.err.println("[" + CLIENT_NAME + "] 警告: 初回起動の印を書けません (" + e + ")");
+            return false;
+        }
     }
 
     private static boolean checkFirstRun(File gameDir) throws IOException {
@@ -206,37 +264,13 @@ public class NeoClient {
         System.out.println("========================================================");
     }
 
-    private static void setupLogCapture(File gameDir) throws IOException {
+    private static void setupLogCapture(File clientDir) throws IOException {
         // ログは versions/.Neo-Client/ (このバージョン自身の名前空間)の中に置く
-        File logDir = new File(versionDir(gameDir), LOG_DIR_NAME);
+        File logDir = new File(clientDir, LOG_DIR_NAME);
         if (!logDir.exists()) {
             logDir.mkdirs();
         }
-        File logFile = new File(logDir, "latest.log");
-        // 前回の latest.log は、その日時の名前で残す。古いものは KEEP_OLD_LOGS 個まで
-        if (logFile.isFile()) {
-            String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss").format(new Date(logFile.lastModified()));
-            if (!logFile.renameTo(new File(logDir, stamp + ".log"))) {
-                try {
-                    Files.deleteIfExists(logFile.toPath());
-                } catch (IOException e) {
-                    // 同時に起動している別の .Neo-Client が開いたまま(Windows は使用中のファイルを消せない)。
-                    // その記録は残し、この起動は別の名前へ書く
-                    logFile = new File(logDir, "latest-" + ProcessHandle.current().pid() + ".log");
-                }
-            }
-        }
-        File[] old = logDir.listFiles((d, n) -> n.endsWith(".log") && !n.equals("latest.log"));
-        if (old != null && old.length > KEEP_OLD_LOGS) {
-            java.util.Arrays.sort(old, java.util.Comparator.comparing(File::getName));
-            for (int i = 0; i < old.length - KEEP_OLD_LOGS; i++) {
-                try {
-                    Files.deleteIfExists(old[i].toPath());
-                } catch (IOException e) {
-                    // 別の起動が書いている途中の記録は、次の機会に消す
-                }
-            }
-        }
+        File logFile = rotateLogs(logDir);
 
         // 標準出力と標準エラーの両方から同じファイルへ書くので、書き込みは1つのロックでまとめる
         OutputStream file = new java.io.BufferedOutputStream(new FileOutputStream(logFile));
@@ -247,6 +281,37 @@ public class NeoClient {
         System.setErr(teeErr);
 
         System.out.println("[" + CLIENT_NAME + "] ログ保存先: " + logFile.getAbsolutePath());
+    }
+
+    /**
+     * 前回の latest.log を、その日時の名前で残す(同じ名前があれば -1, -2 を付ける)。
+     * 古いものは更新日時の古い順に消し、KEEP_OLD_LOGS 個まで残す。今回書くファイルを返す。
+     */
+    static File rotateLogs(File logDir) {
+        File logFile = new File(logDir, "latest.log");
+        if (logFile.isFile()) {
+            String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss").format(new Date(logFile.lastModified()));
+            File dest = new File(logDir, stamp + ".log");
+            for (int i = 1; dest.exists(); i++) dest = new File(logDir, stamp + "-" + i + ".log");
+            if (!logFile.renameTo(dest)) {
+                // 同時に起動している別の .Neo-Client が開いたまま(Windows は使用中のファイルを改名できない)。
+                // その記録は残し、この起動は別の名前へ書く
+                logFile = new File(logDir, "latest-" + ProcessHandle.current().pid() + ".log");
+            }
+        }
+        File[] old = logDir.listFiles((d, n) -> n.endsWith(".log") && !n.equals("latest.log"));
+        if (old != null && old.length > KEEP_OLD_LOGS) {
+            java.util.Arrays.sort(old, java.util.Comparator.comparingLong(File::lastModified));
+            for (int i = 0; i < old.length - KEEP_OLD_LOGS; i++) {
+                if (old[i].equals(logFile)) continue;
+                try {
+                    Files.deleteIfExists(old[i].toPath());
+                } catch (IOException e) {
+                    // 別の起動が書いている途中の記録は、次の機会に消す
+                }
+            }
+        }
+        return logFile;
     }
 
     private static void invokeMain(String className, String[] args) throws Exception {

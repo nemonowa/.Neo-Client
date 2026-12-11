@@ -1,7 +1,10 @@
 # .Neo-Client build script (ASCII only: safe for Windows PowerShell 5.1)
 # Steps: compile -> test -> jar -> update sha1/size in .Neo-Client.json -> release files
-param([switch]$SkipTests)
+# -Version 1.1 : also write the version into the library name and the download URL (release tag v1.1).
+#   Give each release its own tag, so the old zip and the old JSON keep pointing at the old neoclient.jar.
+param([switch]$SkipTests, [string]$Version)
 $ErrorActionPreference = 'Stop'
+if ($Version -and ($Version -notmatch '^[0-9]+(\.[0-9]+)*$')) { throw "-Version must look like 1.1 (got: $Version)" }
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $root
 
@@ -48,16 +51,24 @@ $tmpdir = Join-Path $root 'build\testroot'
 if (Test-Path (Join-Path $root 'build')) { Remove-Item (Join-Path $root 'build') -Recurse -Force }
 New-Item -ItemType Directory -Force $out, $tout, $tmpdir | Out-Null
 
+# Source lists are written as UTF-8 without BOM (javac 18+ reads @files as UTF-8).
+# 'Set-Content -Encoding ASCII' turned non-ASCII folder names (for example a Japanese user name) into '?'.
+$utf8 = New-Object System.Text.UTF8Encoding($false)
+function Write-SourceList([string]$dir, [string]$listPath) {
+  $lines = @(Get-ChildItem $dir -Recurse -Filter *.java | ForEach-Object { '"' + ($_.FullName -replace '\\','/') + '"' })
+  [System.IO.File]::WriteAllLines($listPath, [string[]]$lines, $utf8)
+}
+
 # 1) compile
 $srcList = Join-Path $root 'build\sources.txt'
-Get-ChildItem (Join-Path $root 'src') -Recurse -Filter *.java | ForEach-Object { '"' + ($_.FullName -replace '\\','/') + '"' } | Set-Content $srcList -Encoding ASCII
+Write-SourceList (Join-Path $root 'src') $srcList
 Run $javac @('--release','21','-encoding','UTF-8','-d',$out,"@$srcList")
 Write-Host 'compile: OK'
 
 # 2) test (a failure stops the build before the jar is made)
 if (-not $SkipTests) {
   $tList = Join-Path $root 'build\tester-sources.txt'
-  Get-ChildItem (Join-Path $root 'tester') -Recurse -Filter *.java | ForEach-Object { '"' + ($_.FullName -replace '\\','/') + '"' } | Set-Content $tList -Encoding ASCII
+  Write-SourceList (Join-Path $root 'tester') $tList
   Run $javac @('-encoding','UTF-8','-cp',$out,'-d',$tout,"@$tList")
   $cp = "$out;$tout"
   foreach ($cls in @('neo.client.setup.ModSetupTester','neo.client.loader.NeoClientTester')) {
@@ -83,7 +94,6 @@ $size = (Get-Item $jarPath).Length
 Write-Host "jar: neoclient.jar sha1=$sha1 size=$size"
 
 # 4) write sha1/size into the JSON and the installer (no BOM, line endings kept)
-$utf8 = New-Object System.Text.UTF8Encoding($false)
 function Update-File([string]$path, [string]$pattern, [string]$replacement) {
   $text = [System.IO.File]::ReadAllText($path, $utf8)
   $re = New-Object System.Text.RegularExpressions.Regex($pattern, 'Singleline')
@@ -91,7 +101,13 @@ function Update-File([string]$path, [string]$pattern, [string]$replacement) {
   [System.IO.File]::WriteAllText($path, $re.Replace($text, $replacement, 1), $utf8)
 }
 Update-File (Join-Path $root '.Neo-Client.json') '("artifact"\s*:\s*\{.*?"sha1"\s*:\s*")[0-9a-fA-F]{40}(".*?"size"\s*:\s*)\d+' ('${1}' + $sha1 + '${2}' + $size)
-Write-Host 'updated: .Neo-Client.json'
+if ($Version) {
+  Update-File (Join-Path $root '.Neo-Client.json') '("name"\s*:\s*"com\.neo:neoclient:)[^"]+(")' ('${1}' + $Version + '${2}')
+  Update-File (Join-Path $root '.Neo-Client.json') '(/releases/download/v)[^/"]+(/neoclient\.jar")' ('${1}' + $Version + '${2}')
+  Write-Host "updated: .Neo-Client.json (version $Version, tag v$Version)"
+} else {
+  Write-Host 'updated: .Neo-Client.json'
+}
 
 # 5) release files in admin\release: Neo-Client.zip (the .Neo-Client folder + installers + README) and Neo-Client.json (for self-update)
 $rel = Join-Path $root 'admin\release'
@@ -115,4 +131,8 @@ Write-Host 'release: admin\release\Neo-Client.zip, admin\release\Neo-Client.json
 Remove-Item (Join-Path $root 'build') -Recurse -Force
 Write-Host ''
 Write-Host "DONE  neoclient.jar  sha1=$sha1  size=$size"
-Write-Host 'Next: upload neoclient.jar first, then admin\release\Neo-Client.json and Neo-Client.zip, to the same Release.'
+if ($Version) {
+  Write-Host "Next: create a new Release with tag v$Version. Upload neoclient.jar first, then admin\release\Neo-Client.json and Neo-Client.zip. Keep the old Releases."
+} else {
+  Write-Host 'Next: upload neoclient.jar first, then admin\release\Neo-Client.json and Neo-Client.zip, to the same Release.'
+}

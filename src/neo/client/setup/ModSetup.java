@@ -13,12 +13,17 @@ import java.net.HttpURLConnection;
 import java.net.URI;
 import java.net.URL;
 import java.net.URLEncoder;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
+import java.nio.channels.OverlappingFileLockException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -41,6 +46,7 @@ import java.util.zip.ZipFile;
  *   (Modrinthのファイル名は "+mc26.3" のようにMODごとに表記が違うため)
  * - 揃っていてハッシュも一致するなら通信しない(オフラインでも起動できる)
  * - 失敗しても起動は止めない(結果は戻り値で返し、呼び出し側が警告する)
+ * - 2つ同時に起動した時は、ロックファイルで導入を1つずつにする(後の起動は前の起動が終わるのを待つ)
  *
  * システムプロパティ:
  *   neo.skipModSetup=true  この処理をまるごとスキップ
@@ -52,6 +58,8 @@ import java.util.zip.ZipFile;
  * NeoMods は Modrinth ではなく GitHub のリリースから取る。タグが v+MCバージョン(v26.3 など)の
  * 最新のリリースを選び、GitHub が付ける SHA-256 で検証する。起動のたびに最新を確かめ、新しい版が出ていれば入れ替える
  * (確かめられなければ、入れ済みの版のまま起動する)。
+ * GitHub API への問い合わせは、かかった時間と残り回数(X-RateLimit-*)をログに1行ずつ出す。
+ * 認証なしの GitHub API は1つのIPから1時間に60回までで、1回の起動で2回使う。
  */
 public final class ModSetup {
 
@@ -68,6 +76,7 @@ public final class ModSetup {
     private static final String LOADER = "fabric";
     private static final String CLIENT_NAME = ".Neo-Client";
     private static final String STATE_FILE_NAME = "neoclient_mods.properties";
+    private static final String LOCK_FILE_NAME = "neoclient_mods.lock";
     private static final String TAG = "[.Neo-Client][mods]";
     private static final String DEFAULT_API = "https://api.modrinth.com";
     private static final String CDN_HOST = "cdn.modrinth.com";
@@ -84,6 +93,8 @@ public final class ModSetup {
     private static final int DOWNLOAD_READ_TIMEOUT_MS = 60_000;
     private static final long MAX_API_BYTES = 5L * 1024 * 1024;
     private static final long MAX_JAR_BYTES = 100L * 1024 * 1024;
+    /** 別の起動が導入中の時に待つ最長時間。過ぎたらこの回は導入を飛ばす */
+    private static final long LOCK_WAIT_MS = 120_000;
 
     private ModSetup() {}
 
@@ -93,12 +104,42 @@ public final class ModSetup {
             info("MOD自動導入をスキップします(neo.skipModSetup)");
             return true;
         }
+        long started = System.nanoTime();
         File modsDir = new File(gameDir, "mods");
         if (!modsDir.isDirectory() && !modsDir.mkdirs()) {
             warn("modsフォルダを作成できません: " + modsDir);
             return false;
         }
-        File stateFile = new File(NeoClient.versionDir(gameDir), STATE_FILE_NAME);
+        File versionDir = NeoClient.versionDir(gameDir);
+        FileLock lock;
+        try {
+            lock = lock(new File(versionDir, LOCK_FILE_NAME));
+        } catch (IOException e) {
+            warn("ロックファイルを作れないため、MODの導入を飛ばします (" + e + ")");
+            return false;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+        if (lock == null) {
+            warn("別の .Neo-Client がMODを導入中のまま終わらないため、この起動ではMODの導入を飛ばします");
+            return false;
+        }
+        try {
+            return ensureLocked(modsDir, new File(versionDir, STATE_FILE_NAME), mcVersion);
+        } finally {
+            // ゲームの起動はこの処理が終わるまで待たされるので、かかった時間を残す
+            info("MODの準備にかかった時間: " + elapsedMs(started) + " ms");
+            try {
+                lock.channel().close(); // ロックも外れる
+            } catch (IOException ignored) {
+                // プロセスが終われば外れる
+            }
+        }
+    }
+
+    /** ロックを取った後の本体。状態ファイルはロックを取ってから読む(先の起動の結果を見るため) */
+    private static boolean ensureLocked(File modsDir, File stateFile, String mcVersion) {
         Properties state = loadState(stateFile);
         boolean force = Boolean.getBoolean("neo.updateMods");
 
@@ -120,12 +161,48 @@ public final class ModSetup {
             }
         }
         saveState(stateFile, state);
-        warnDuplicates(modsDir);
+        boolean duplicated = resolveDuplicates(modsDir, state);
         if (failed > 0) {
             warn(failed + " 個のMODを準備できませんでした。ネットワーク接続を確認してください。"
                     + "(このままゲームは起動を続けます)");
         }
-        return failed == 0;
+        // 同じMODが2つあるとFabricは起動に失敗するので、揃っているとは言わない
+        return failed == 0 && !duplicated;
+    }
+
+    /**
+     * ロックファイルの排他ロックを取る。別のプロセスが持っていれば、離すまで LOCK_WAIT_MS まで待つ。
+     * 取れなければ null。ロックはプロセスが終われば必ず外れる。
+     */
+    private static FileLock lock(File lockFile) throws IOException, InterruptedException {
+        File dir = lockFile.getParentFile();
+        if (dir != null && !dir.isDirectory()) dir.mkdirs();
+        FileChannel ch = FileChannel.open(lockFile.toPath(), StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+        long deadline = System.currentTimeMillis() + LOCK_WAIT_MS;
+        boolean told = false;
+        try {
+            while (true) {
+                FileLock l;
+                try {
+                    l = ch.tryLock();
+                } catch (OverlappingFileLockException e) {
+                    l = null; // 同じJVMの別スレッドが持っている
+                }
+                if (l != null) return l;
+                if (!told) {
+                    info("別の .Neo-Client がMODを導入中です。終わるまで待ちます");
+                    told = true;
+                }
+                if (System.currentTimeMillis() >= deadline) {
+                    ch.close();
+                    return null;
+                }
+                Thread.sleep(200);
+            }
+        } catch (IOException | InterruptedException | RuntimeException e) {
+            ch.close();
+            throw e;
+        }
     }
 
     // ------------------------------------------------------------------ 1 MOD 分
@@ -135,12 +212,13 @@ public final class ModSetup {
             throws Exception {
         String algorithm = repo == null ? "SHA-512" : "SHA-256";
         String hashKey = slug + "." + algorithm.replace("-", "").toLowerCase();
+        retryPendingDeletes(slug, modsDir, state);
         String curFile = state.getProperty(slug + ".file");
         String curHash = state.getProperty(hashKey);
         boolean sameMc = mc.equals(state.getProperty(slug + ".mc"));
 
         boolean installed = sameMc && curFile != null && curHash != null && isSafeJarName(curFile)
-                && new File(modsDir, curFile).isFile() && curHash.equalsIgnoreCase(digest(new File(modsDir, curFile), algorithm));
+                && new File(modsDir, curFile).isFile() && hashMatches(slug, new File(modsDir, curFile), curHash, algorithm, state);
 
         // Modrinthの物は、揃っていてハッシュも一致するなら通信しない(版の組み合わせを勝手に変えないため)
         if (repo == null && !force && installed) {
@@ -171,19 +249,74 @@ public final class ModSetup {
             info(slug + ": ダウンロードします " + remote.filename
                     + " (" + remote.versionNumber + ", " + remote.versionType
                     + (remote.pinned ? ", 他のMODが必須と指定した版" : "") + ")");
+            long dlStart = System.nanoTime();
             download(remote, modsDir, target);
-            info(slug + ": 完了 " + remote.filename);
+            info(slug + ": 完了 " + remote.filename + " (" + elapsedMs(dlStart) + " ms)");
         }
 
-        // 自分が管理していた旧ファイルだけを入れ替える(ユーザーの別ファイルには触らない)
-        if (curFile != null && !curFile.equals(remote.filename) && isSafeJarName(curFile)) {
-            Files.deleteIfExists(new File(modsDir, curFile).toPath());
-        }
+        // 状態は先に新しい版へ更新する(旧ファイルを消せなくても、次の起動で「旧版が揃っている」と誤らないため)
         state.setProperty(slug + ".file", remote.filename);
         state.setProperty(hashKey, remote.hash.toLowerCase());
         state.setProperty(slug + ".mc", mc);
         state.setProperty(slug + ".version", remote.versionNumber);
         state.setProperty(slug + ".requires", String.join(",", remote.requires));
+        rememberStamp(slug, target, state);
+
+        // 自分が管理していた旧ファイルだけを消す(ユーザーの別ファイルには触らない)。
+        // 消せなければ(Windowsで別のゲームが開いている時など)状態に残し、次の起動で消す
+        if (curFile != null && !curFile.equals(remote.filename) && isSafeJarName(curFile)) {
+            try {
+                Files.deleteIfExists(new File(modsDir, curFile).toPath());
+            } catch (IOException e) {
+                warn(slug + ": 旧ファイル " + curFile + " を消せません。次の起動で消します (" + e + ")");
+                addPendingDelete(slug, curFile, state);
+            }
+        }
+    }
+
+    /**
+     * jar のハッシュが期待どおりか。前回確かめた時からサイズと更新日時が変わっていなければ、計算し直さない
+     * (毎回の起動で数MBのjarを読み直さないため)。
+     */
+    private static boolean hashMatches(String slug, File jar, String expected, String algorithm, Properties state) throws Exception {
+        String stamp = jar.length() + ":" + jar.lastModified();
+        if (stamp.equals(state.getProperty(slug + ".stamp"))) return true;
+        if (!expected.equalsIgnoreCase(digest(jar, algorithm))) return false;
+        state.setProperty(slug + ".stamp", stamp);
+        return true;
+    }
+
+    private static void rememberStamp(String slug, File jar, Properties state) {
+        if (jar.isFile()) state.setProperty(slug + ".stamp", jar.length() + ":" + jar.lastModified());
+        else state.remove(slug + ".stamp");
+    }
+
+    /** 前の起動で消せなかった旧ファイルを消す。消せた物と、今使っているファイルは一覧から外す */
+    private static void retryPendingDeletes(String slug, File modsDir, Properties state) {
+        String key = slug + ".delete";
+        String list = state.getProperty(key);
+        if (list == null) return;
+        String current = state.getProperty(slug + ".file");
+        List<String> left = new ArrayList<>();
+        for (String name : list.split(",")) {
+            name = name.trim();
+            if (!isSafeJarName(name) || name.equals(current)) continue;
+            try {
+                Files.deleteIfExists(new File(modsDir, name).toPath());
+                info(slug + ": 前回消せなかった旧ファイル " + name + " を消しました");
+            } catch (IOException e) {
+                left.add(name);
+            }
+        }
+        if (left.isEmpty()) state.remove(key);
+        else state.setProperty(key, String.join(",", left));
+    }
+
+    private static void addPendingDelete(String slug, String name, Properties state) {
+        String key = slug + ".delete";
+        String list = state.getProperty(key);
+        if (list == null || list.isEmpty()) state.setProperty(key, name);
+        else if (!List.of(list.split(",")).contains(name)) state.setProperty(key, list + "," + name);
     }
 
     // ------------------------------------------------------------------ Modrinth API
@@ -277,7 +410,8 @@ public final class ModSetup {
     private static Remote resolveGithub(String repo, String mc) throws IOException {
         Object root;
         try {
-            root = Json.parse(httpGetString(githubApiBase() + "/repos/" + repo + "/releases?per_page=30"));
+            // 他のMC向けのリリースが多くても目的の版が一覧から漏れないよう、1回で取れる最大の100件を見る
+            root = Json.parse(httpGetString(githubApiBase() + "/repos/" + repo + "/releases?per_page=100"));
         } catch (IllegalArgumentException e) {
             throw new IOException("APIの応答を解析できません: " + e.getMessage());
         }
@@ -295,12 +429,14 @@ public final class ModSetup {
         }
         if (chosen == null) throw new IOException("Minecraft " + mc + " 向けのリリースが見つかりません");
 
+        // ソースやJavadocのjarは MOD ではないので選ばない
         Map<String, Object> asset = null;
         for (Map<String, Object> a : castList(chosen.get("assets"))) {
-            if (String.valueOf(a.get("name")).toLowerCase().endsWith(".jar")) {
-                asset = a;
-                break;
-            }
+            String name = String.valueOf(a.get("name")).toLowerCase();
+            if (!name.endsWith(".jar")) continue;
+            if (name.endsWith("-sources.jar") || name.endsWith("-javadoc.jar") || name.endsWith("-dev.jar")) continue;
+            asset = a;
+            break;
         }
         if (asset == null) throw new IOException("jarファイルが見つかりません");
 
@@ -394,7 +530,7 @@ public final class ModSetup {
             if (!(json instanceof Map) || !CLIENT_NAME.equals(((Map<?, ?>) json).get("id"))) {
                 throw new IOException("id が " + CLIENT_NAME + " ではありません");
             }
-            File part = new File(versionDir, "." + CLIENT_NAME + ".json.part");
+            File part = Files.createTempFile(versionDir.toPath(), "." + CLIENT_NAME + ".json.", ".part").toFile();
             Files.write(part.toPath(), body);
             try {
                 Files.move(part.toPath(), local.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
@@ -502,10 +638,12 @@ public final class ModSetup {
     }
 
     private static String httpGetString(String url) throws IOException {
+        long start = System.nanoTime();
         HttpURLConnection c = open(url, API_READ_TIMEOUT_MS);
         c.setRequestProperty("Accept", "application/json");
+        int code = -1;
         try {
-            int code = c.getResponseCode();
+            code = c.getResponseCode();
             if (code != 200) throw new IOException("HTTP " + code + " (" + url + ")");
             try (InputStream in = c.getInputStream()) {
                 byte[] body = in.readNBytes((int) MAX_API_BYTES + 1);
@@ -513,17 +651,65 @@ public final class ModSetup {
                 return new String(body, StandardCharsets.UTF_8);
             }
         } finally {
+            logGithubApi(url, c, code, start);
             c.disconnect();
         }
     }
 
+    /**
+     * GitHub API への問い合わせ1回分を記録する: かかった時間と、残り回数・上限・回復時刻(X-RateLimit-*)。
+     * 回数制限に当たった時(403 で残り0、または 429)は警告にする。GitHub 以外の問い合わせは記録しない。
+     */
+    private static void logGithubApi(String url, HttpURLConnection c, int code, long start) {
+        String base = githubApiBase();
+        if (!url.startsWith(base + "/")) return;
+        String path = url.substring(base.length());
+        if (!path.startsWith("/repos/")) return; // テストで Modrinth と同じホストにした時に混ざらないように
+        int q = path.indexOf('?');
+        if (q >= 0) path = path.substring(0, q);
+        StringBuilder sb = new StringBuilder("GitHub API: ").append(path).append(" -> ")
+                .append(code > 0 ? "HTTP " + code : "応答なし").append(", ").append(elapsedMs(start)).append(" ms");
+        boolean limited = false;
+        if (code > 0) { // 応答が無い時にヘッダーを読むと、もう一度接続しにいくので読まない
+            String remaining = c.getHeaderField("X-RateLimit-Remaining");
+            String limit = c.getHeaderField("X-RateLimit-Limit");
+            if (remaining != null && limit != null) sb.append(", 残り ").append(remaining).append("/").append(limit).append(" 回");
+            String reset = formatEpoch(c.getHeaderField("X-RateLimit-Reset"));
+            if (reset != null) sb.append(" (回復 ").append(reset).append(")");
+            String retryAfter = c.getHeaderField("Retry-After");
+            if (retryAfter != null) sb.append(", Retry-After ").append(retryAfter).append(" 秒");
+            limited = code == 429 || (code == 403 && "0".equals(remaining));
+        }
+        if (limited) {
+            warn("GitHub の回数制限に当たりました。回復するまで NeoMods の更新確認と自己更新はできません (" + sb + ")");
+        } else {
+            info(sb.toString());
+        }
+    }
+
+    /** UNIX時刻(秒)を、この環境の時刻 yyyy-MM-dd HH:mm:ss にする。読めなければ null */
+    private static String formatEpoch(String seconds) {
+        if (seconds == null) return null;
+        try {
+            return new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(new java.util.Date(Long.parseLong(seconds.trim()) * 1000));
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    private static long elapsedMs(long startNanos) {
+        return (System.nanoTime() - startNanos) / 1_000_000;
+    }
+
     /** .part に落として ハッシュ とサイズを検証し、一致したときだけ本来の名前に移す。 */
     private static void download(Remote r, File modsDir, File target) throws Exception {
-        File part = new File(modsDir, "." + r.filename + ".part");
+        // .part は毎回別の名前にする(同じ名前だと、別のプロセスが途中のファイルを横取り・上書きしうる)
+        File part = Files.createTempFile(modsDir.toPath(), "." + r.filename + ".", ".part").toFile();
         MessageDigest md = MessageDigest.getInstance(r.hashAlgorithm);
         long total = 0;
-        HttpURLConnection c = open(r.url, DOWNLOAD_READ_TIMEOUT_MS);
+        HttpURLConnection c = null;
         try {
+            c = open(r.url, DOWNLOAD_READ_TIMEOUT_MS);
             int code = c.getResponseCode();
             if (code != 200) throw new IOException("HTTP " + code + " (" + r.url + ")");
             try (InputStream in = c.getInputStream(); OutputStream out = Files.newOutputStream(part.toPath())) {
@@ -549,31 +735,78 @@ public final class ModSetup {
                 Files.move(part.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
             }
         } finally {
-            c.disconnect();
+            if (c != null) c.disconnect();
             Files.deleteIfExists(part.toPath()); // 失敗時の取り残しを掃除(成功時は既に無い)
         }
     }
 
-    // ------------------------------------------------------------------ 重複MODの警告
+    // ------------------------------------------------------------------ 重複MODの片付け
 
-    /** 同じmod idのjarが複数あるとFabricは起動に失敗する。自動削除はせず警告する。 */
-    private static void warnDuplicates(File modsDir) {
-        File[] jars = modsDir.listFiles((d, n) -> n.toLowerCase().endsWith(".jar"));
-        if (jars == null) return;
-        Map<String, List<String>> byId = new LinkedHashMap<>();
-        for (File jar : jars) {
-            String id = readModId(jar);
-            if (id != null) byId.computeIfAbsent(id, k -> new ArrayList<>()).add(jar.getName());
-        }
+    /** 使わなくした jar に付ける名前の末尾。Fabric は .jar で終わるファイルしか読まない */
+    static final String DISABLED_SUFFIX = ".disabled";
+
+    /**
+     * 同じmod idのjarが複数あるとFabricは起動に失敗する。状態ファイルが今の版として記録している jar が
+     * mods にあれば、それ以外の同じmod idのjarを消さずに「名前.jar.disabled」へ名前を変える
+     * (ユーザーが自分で置いた jar も対象になる。戻すときは .disabled を外す)。
+     * どれが今の版か分からない時や、名前を変えられなかった時は警告だけにして true を返す。
+     */
+    private static boolean resolveDuplicates(File modsDir, Properties state) {
+        Map<String, List<String>> byId = jarsById(modsDir);
         List<String> ids = new ArrayList<>(List.of(REQUIRED_MODS));
         for (String[] m : GITHUB_MODS) ids.add(m[0]);
+        boolean found = false;
         for (String slug : ids) {
             List<String> names = byId.get(slug);
-            if (names != null && names.size() > 1) {
+            if (names == null || names.size() < 2) continue;
+            String keep = state.getProperty(slug + ".file");
+            if (keep == null || !names.contains(keep)) {
+                found = true;
                 warn("mod '" + slug + "' のjarが複数あります " + names
+                        + " 。どれが今の版か分からないため、そのままにします。重複すると起動に失敗するので、"
+                        + "不要な方を手動で削除するか、名前の末尾に " + DISABLED_SUFFIX + " を付けてください。");
+                continue;
+            }
+            List<String> left = new ArrayList<>();
+            for (String name : names) {
+                if (name.equals(keep)) continue;
+                File to = disabledName(modsDir, name);
+                try {
+                    Files.move(new File(modsDir, name).toPath(), to.toPath());
+                    warn("mod '" + slug + "' のjarが複数あったため、今の版 " + keep + " を残し、" + name
+                            + " を " + to.getName() + " に名前を変えました(使う時は末尾の " + DISABLED_SUFFIX + " を外してください)");
+                } catch (IOException | RuntimeException e) {
+                    left.add(name);
+                    warn("mod '" + slug + "' の重複した " + name + " の名前を変えられませんでした (" + e + ")");
+                }
+            }
+            if (!left.isEmpty()) {
+                found = true;
+                warn("mod '" + slug + "' のjarが複数あります " + left + " と " + keep
                         + " 。重複すると起動に失敗するので、不要な方を手動で削除してください。");
             }
         }
+        return found;
+    }
+
+    private static Map<String, List<String>> jarsById(File modsDir) {
+        Map<String, List<String>> byId = new LinkedHashMap<>();
+        File[] jars = modsDir.listFiles((d, n) -> n.toLowerCase().endsWith(".jar"));
+        if (jars == null) return byId;
+        Arrays.sort(jars); // 警告の並びを毎回同じにする
+        for (File jar : jars) {
+            if (!jar.isFile()) continue;
+            String id = readModId(jar);
+            if (id != null) byId.computeIfAbsent(id, k -> new ArrayList<>()).add(jar.getName());
+        }
+        return byId;
+    }
+
+    /** 「名前.jar.disabled」。もうあれば「名前.jar.2.disabled」「.3」…(前に片付けた分を上書きしない) */
+    private static File disabledName(File modsDir, String name) {
+        File f = new File(modsDir, name + DISABLED_SUFFIX);
+        for (int i = 2; f.exists(); i++) f = new File(modsDir, name + "." + i + DISABLED_SUFFIX);
+        return f;
     }
 
     private static String readModId(File jar) {
@@ -608,15 +841,31 @@ public final class ModSetup {
         return p;
     }
 
+    /** 一時ファイルに書いてから置き換える(書いている途中で落ちても、空や半端な状態ファイルを残さない) */
     private static void saveState(File f, Properties p) {
+        File tmp = null;
         try {
-            File dir = f.getParentFile();
-            if (dir != null && !dir.isDirectory()) dir.mkdirs();
-            try (Writer w = new OutputStreamWriter(Files.newOutputStream(f.toPath()), StandardCharsets.UTF_8)) {
+            File dir = f.getAbsoluteFile().getParentFile();
+            if (!dir.isDirectory()) dir.mkdirs();
+            tmp = Files.createTempFile(dir.toPath(), "." + f.getName() + ".", ".tmp").toFile();
+            try (Writer w = new OutputStreamWriter(Files.newOutputStream(tmp.toPath()), StandardCharsets.UTF_8)) {
                 p.store(w, "managed by .Neo-Client");
+            }
+            try {
+                Files.move(tmp.toPath(), f.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(tmp.toPath(), f.toPath(), StandardCopyOption.REPLACE_EXISTING);
             }
         } catch (IOException e) {
             warn("状態ファイルを保存できません: " + e);
+        } finally {
+            if (tmp != null) {
+                try {
+                    Files.deleteIfExists(tmp.toPath());
+                } catch (IOException ignored) {
+                    // 次の保存には影響しない
+                }
+            }
         }
     }
 

@@ -10,6 +10,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -19,8 +20,8 @@ import java.util.zip.ZipOutputStream;
 
 /**
  * ModSetup のテスト。ローカルの仮Modrinthサーバー(v2のレスポンス形式を再現)で確認する。
- * 実行: javac -cp neoclient.jar -d testout tester/ModSetupTester.java
- *       java -Dtest.root=<空の作業dir> -cp neoclient.jar:testout neo.client.setup.ModSetupTester   (最後に ALL PASS)
+ * 実行: javac -encoding UTF-8 -cp out -d tout $(find tester -name "*.java")   (out は src をコンパイルした先)
+ *       java -Dtest.root=<空の作業dir> -cp out:tout neo.client.setup.ModSetupTester   (最後に ALL PASS。Windows は out;tout)
  */
 public class ModSetupTester {
 
@@ -49,6 +50,8 @@ public class ModSetupTester {
     static byte[] neoJar;
     static volatile String neoDigestOverride;
     static volatile String mockMode = "";
+    /** ファイルの応答を途中で止める時間(同時に起動した時の重なりを作るため) */
+    static volatile int fileDelayMs = 0;
     static volatile byte[] clientJson = "{\"id\":\".Neo-Client\",\"v\":2}".getBytes(StandardCharsets.UTF_8);
     static HttpServer server;
     static int port;
@@ -57,7 +60,9 @@ public class ModSetupTester {
     static byte[] jar(String modId, String salt) throws Exception {
         ByteArrayOutputStream bo = new ByteArrayOutputStream();
         try (ZipOutputStream z = new ZipOutputStream(bo)) {
-            z.putNextEntry(new ZipEntry("fabric.mod.json"));
+            ZipEntry e = new ZipEntry("fabric.mod.json");
+            e.setTime(1767225600000L); // 同じ引数なら毎回同じ中身になるように
+            z.putNextEntry(e);
             z.write(("{\"schemaVersion\":1,\"id\":\"" + modId + "\",\"version\":\"" + salt + "\"}")
                     .getBytes(StandardCharsets.UTF_8));
             z.closeEntry();
@@ -144,23 +149,45 @@ public class ModSetupTester {
             for (List<Ver> l : MODS.values()) for (Ver v : l) if (v.filename.equals(name)) body = v.content;
             if (body == null) { ex.sendResponseHeaders(404, -1); ex.close(); return; }
             ex.sendResponseHeaders(200, body.length);
-            ex.getResponseBody().write(body);
+            if (fileDelayMs > 0) {
+                int half = body.length / 2;
+                ex.getResponseBody().write(body, 0, half);
+                ex.getResponseBody().flush();
+                try { Thread.sleep(fileDelayMs); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+                ex.getResponseBody().write(body, half, body.length - half);
+            } else {
+                ex.getResponseBody().write(body);
+            }
             ex.close();
         });
-        // GitHub Releases(NeoMods)。新しい順: プレリリース → 別のMC向け → 26.3向け
+        // GitHub Releases(NeoMods)。新しい順: プレリリース → 別のMC向け → 26.3向け(ソースのjarが先に並ぶ)
         server.createContext("/repos/nemonowa/NeoMod/releases", ex -> {
             GH_REQ.incrementAndGet();
+            // 本物の GitHub API と同じ回数制限のヘッダー
+            boolean limited = "GH_LIMIT".equals(mockMode);
+            ex.getResponseHeaders().add("X-RateLimit-Limit", "60");
+            ex.getResponseHeaders().add("X-RateLimit-Remaining", limited ? "0" : "57");
+            ex.getResponseHeaders().add("X-RateLimit-Reset", "1800000000");
+            if (limited) {
+                byte[] msg = "{\"message\":\"API rate limit exceeded\"}".getBytes(StandardCharsets.UTF_8);
+                ex.sendResponseHeaders(403, msg.length);
+                ex.getResponseBody().write(msg);
+                ex.close();
+                return;
+            }
             String digest;
             try { digest = neoDigestOverride != null ? neoDigestOverride : "sha256:" + sha256(neoJar); }
             catch (Exception e) { throw new RuntimeException(e); }
             String base = "http://127.0.0.1:" + port + "/gh/";
             String asset = "{\"name\":\"NeoMod.jar\",\"size\":" + neoJar.length + ",\"digest\":\"" + digest
                     + "\",\"browser_download_url\":\"" + base + "NeoMod.jar\"}";
+            String sources = "{\"name\":\"NeoMod-sources.jar\",\"size\":1,\"digest\":\"sha256:" + "0".repeat(64)
+                    + "\",\"browser_download_url\":\"" + base + "NeoMod-sources.jar\"},";
             String other = "{\"name\":\"NeoMod.jar\",\"size\":1,\"digest\":\"sha256:" + "0".repeat(64)
                     + "\",\"browser_download_url\":\"" + base + "other.jar\"}";
             byte[] out = ("[{\"tag_name\":\"v26.4-pre\",\"draft\":false,\"prerelease\":true,\"assets\":[" + other + "]},"
                     + "{\"tag_name\":\"v26.4\",\"draft\":false,\"prerelease\":false,\"assets\":[" + other + "]},"
-                    + "{\"tag_name\":\"v" + MC + "\",\"draft\":false,\"prerelease\":false,\"assets\":[" + asset + "]}]")
+                    + "{\"tag_name\":\"v" + MC + "\",\"draft\":false,\"prerelease\":false,\"assets\":[" + sources + asset + "]}]")
                     .getBytes(StandardCharsets.UTF_8);
             ex.sendResponseHeaders(200, out.length);
             ex.getResponseBody().write(out);
@@ -189,6 +216,7 @@ public class ModSetupTester {
             ex.getResponseBody().write(neoJar);
             ex.close();
         });
+        server.setExecutor(java.util.concurrent.Executors.newCachedThreadPool()); // 同時の要求を並べずに受ける
         server.start();
         System.setProperty("neo.modrinthApi", "http://127.0.0.1:" + port);
         System.setProperty("neo.githubApi", "http://127.0.0.1:" + port);
@@ -245,9 +273,13 @@ public class ModSetupTester {
         check("sodium は release 0.9.2(beta/alphaは入れない)", has(m1, "sodium-fabric-0.9.2+mc26.3.jar")
                 && !has(m1, "sodium-fabric-0.9.3-beta.1+mc26.3.jar") && !has(m1, "sodium-fabric-0.9.3-alpha.1+mc26.3.jar"));
         check("iris を配置(+mc26.3形式)", has(m1, "iris-fabric-1.11.7+mc26.3.jar"));
-        check("NeoMods は GitHub の v26.3 から配置(プレリリース・別のMC向けは使わない)", has(m1, "NeoMod.jar")
+        check("NeoMods は GitHub の v26.3 から配置(プレリリース・別のMC向け・ソースのjarは使わない)", has(m1, "NeoMod.jar") && !has(m1, "NeoMod-sources.jar")
                 && sha256(read(new File(m1, "NeoMod.jar"))).equals(sha256(neoJar)));
         check("GitHub は API 1回 + ファイル 1回", GH_REQ.get() == 1 && GH_FILE_REQ.get() == 1);
+        check("GitHub API の時間と残り回数をログに出す", r.log().contains("GitHub API: /repos/nemonowa/NeoMod/releases -> HTTP 200, ")
+                && r.log().contains("残り 57/60 回") && r.log().contains("(回復 "));
+        check("MODの準備にかかった時間をログに出す", r.log().contains("MODの準備にかかった時間: "));
+        check("Modrinth の問い合わせは GitHub として記録しない", !r.log().contains("GitHub API: /v2/"));
         check("API 3回 + ファイル 3回", API_REQ.get() == 3 && FILE_REQ.get() == 3);
         check(".part の取り残しなし", noPart(m1));
         check("状態ファイルが versions/.Neo-Client/ に作られる", new File(g1, "versions/.Neo-Client/neoclient_mods.properties").isFile());
@@ -318,12 +350,21 @@ public class ModSetupTester {
         mockMode = "";
         check("例外にならず警告のみ・false", !r.ok() && r.log().contains("3 個"));
 
-        System.out.println("T9: 重複MODの警告(自動削除はしない)");
+        System.out.println("T9: 同じMODのjarが複数あれば、今の版を残して他を .jar.disabled に名前を変える(消さない)");
         File g9 = freshDir(); File m9 = new File(g9, "mods"); m9.mkdirs();
         Files.write(new File(m9, "sodium-old-by-user.jar").toPath(), jar("sodium", "old"));
         r = run(g9);
-        check("重複警告が出る", r.log().contains("'sodium'") && r.log().contains("重複"));
-        check("ユーザーのjarは消さない", has(m9, "sodium-old-by-user.jar"));
+        check("名前を変えたと知らせる", r.log().contains("'sodium'") && r.log().contains("sodium-old-by-user.jar.disabled に名前を変えました"));
+        check("片付いたので true", r.ok());
+        check("ユーザーのjarは消さずに .disabled へ", !has(m9, "sodium-old-by-user.jar") && has(m9, "sodium-old-by-user.jar.disabled")
+                && Arrays.equals(read(new File(m9, "sodium-old-by-user.jar.disabled")), jar("sodium", "old")));
+        check("今の版は残る", has(m9, "sodium-fabric-0.9.2+mc26.3.jar"));
+        Files.write(new File(m9, "sodium-old-by-user.jar").toPath(), jar("sodium", "old2"));
+        r = run(g9);
+        check("前に片付けた分は上書きせず .2.disabled", r.ok() && has(m9, "sodium-old-by-user.jar.2.disabled")
+                && Arrays.equals(read(new File(m9, "sodium-old-by-user.jar.disabled")), jar("sodium", "old")));
+        r = run(g9);
+        check("片付けた後の起動では何も言わない", r.ok() && !r.log().contains("名前を変え") && !r.log().contains("複数あります"));
 
         System.out.println("T10: releaseが無くbetaだけなら beta を使う / alphaだけなら入れない");
         List<Ver> sodiumBackup = MODS.get("sodium");
@@ -439,6 +480,94 @@ public class ModSetupTester {
         File noJson = new File(freshDir(), "versions/.Neo-Client"); noJson.mkdirs();
         runUpdate(noJson);
         check("手元に .Neo-Client.json が無ければ作らない", !new File(noJson, ".Neo-Client.json").exists());
+
+        System.out.println("T21: 2つ同時に起動しても、両方成功し、状態ファイルが空にならない");
+        File g21 = freshDir(); File m21 = new File(g21, "mods");
+        fileDelayMs = 300;
+        boolean[] ok21 = new boolean[2];
+        PrintStream o21 = System.out, e21 = System.err;
+        PrintStream sink = new PrintStream(new ByteArrayOutputStream(), true, StandardCharsets.UTF_8);
+        System.setOut(sink); System.setErr(sink);
+        try {
+            Thread[] th = new Thread[2];
+            for (int k = 0; k < 2; k++) {
+                int kk = k;
+                th[k] = new Thread(() -> ok21[kk] = ModSetup.ensure(g21, MC));
+                th[k].start();
+                Thread.sleep(50);
+            }
+            for (Thread t : th) t.join();
+        } finally { System.setOut(o21); System.setErr(e21); fileDelayMs = 0; }
+        check("両方とも true", ok21[0] && ok21[1]);
+        String st21 = Files.readString(new File(g21, "versions/.Neo-Client/neoclient_mods.properties").toPath());
+        check("状態ファイルに4つとも残る", st21.contains("fabric-api.file=") && st21.contains("sodium.file=")
+                && st21.contains("iris.file=") && st21.contains("neo.file="));
+        check("jar の中身が正しい・.part が残らない", noPart(m21)
+                && sha512(read(new File(m21, "sodium-fabric-0.9.2+mc26.3.jar"))).equals(sha512(MODS.get("sodium").get(2).content))
+                && sha256(read(new File(m21, "NeoMod.jar"))).equals(sha256(neoJar)));
+
+        System.out.println("T22: 状態ファイルを失った後に新しい版が出たら、古い jar を .jar.disabled にして起動できる状態にする");
+        File g22 = freshDir(); File m22 = new File(g22, "mods");
+        run(g22);
+        File st22 = new File(g22, "versions/.Neo-Client/neoclient_mods.properties");
+        Files.delete(st22.toPath());
+        MODS.get("fabric-api").add(0, new Ver("release", "0.166.0+26.3", "2026-10-28T08:00:00Z", "fabric-api-0.166.0+26.3.jar", jar("fabric-api", "166")));
+        r = run(g22);
+        check("戻り値 true・名前を変えたと知らせる", r.ok() && r.log().contains("'fabric-api'")
+                && r.log().contains("fabric-api-0.165.0+26.3.jar.disabled に名前を変えました"));
+        check("新しい版を残し、古い jar は消さずに .disabled へ", has(m22, "fabric-api-0.166.0+26.3.jar")
+                && !has(m22, "fabric-api-0.165.0+26.3.jar") && has(m22, "fabric-api-0.165.0+26.3.jar.disabled"));
+
+        System.out.println("T26: どれが今の版か分からない時(状態が無くオフライン)は名前を変えず、警告して false");
+        File g26 = freshDir(); File m26 = new File(g26, "mods"); m26.mkdirs();
+        Files.write(new File(m26, "sodium-a.jar").toPath(), jar("sodium", "a"));
+        Files.write(new File(m26, "sodium-b.jar").toPath(), jar("sodium", "b"));
+        mockMode = "MALFORMED";
+        r = run(g26);
+        mockMode = "";
+        check("警告して false・どちらも残す", !r.ok() && r.log().contains("どれが今の版か分からない")
+                && has(m26, "sodium-a.jar") && has(m26, "sodium-b.jar") && !has(m26, "sodium-a.jar.disabled"));
+
+        System.out.println("T23: 旧ファイルを消せなくても状態は新しい版になり、次の起動で消す");
+        File g23 = freshDir(); File m23 = new File(g23, "mods");
+        MODS.get("fabric-api").remove(0);
+        run(g23);
+        // 旧版を消せない状況を作る(中身のあるフォルダは消せない)
+        File old23 = new File(m23, "fabric-api-0.165.0+26.3.jar");
+        Files.delete(old23.toPath()); old23.mkdirs(); Files.write(new File(old23, "x").toPath(), new byte[]{1});
+        MODS.get("fabric-api").add(0, new Ver("release", "0.166.0+26.3", "2026-10-28T08:00:00Z", "fabric-api-0.166.0+26.3.jar", jar("fabric-api", "166")));
+        r = run(g23);
+        File st23 = new File(g23, "versions/.Neo-Client/neoclient_mods.properties");
+        String s23 = Files.readString(st23.toPath());
+        check("状態は新しい版・消せなかった旧ファイルを記録", s23.contains("fabric-api.file=fabric-api-0.166.0+26.3.jar")
+                && s23.contains("fabric-api.delete=fabric-api-0.165.0+26.3.jar") && r.log().contains("次の起動で消します"));
+        Files.delete(new File(old23, "x").toPath());
+        r = run(g23);
+        check("次の起動で旧ファイルを消し、記録も消える", !old23.exists() && !Files.readString(st23.toPath()).contains("fabric-api.delete")
+                && r.log().contains("前回消せなかった旧ファイル"));
+        MODS.get("fabric-api").remove(0);
+
+        System.out.println("T24: 状態にサイズと更新日時を残し、変わったjarだけハッシュを確かめ直す");
+        File g24 = freshDir(); File m24 = new File(g24, "mods");
+        run(g24);
+        String s24 = Files.readString(new File(g24, "versions/.Neo-Client/neoclient_mods.properties").toPath());
+        check("状態に stamp を記録", s24.contains("sodium.stamp=") && s24.contains("neo.stamp="));
+        File sod24 = new File(m24, "sodium-fabric-0.9.2+mc26.3.jar");
+        byte[] same = new byte[(int) sod24.length()];
+        Files.write(sod24.toPath(), same); // 同じサイズの壊れた中身
+        sod24.setLastModified(sod24.lastModified() + 5000);
+        f = FILE_REQ.get();
+        r = run(g24);
+        check("サイズが同じでも更新日時が変われば確かめ直して再取得", FILE_REQ.get() == f + 1
+                && sha512(read(sod24)).equals(sha512(MODS.get("sodium").get(2).content)) && r.ok());
+
+        System.out.println("T25: GitHub の回数制限に当たったら、それと分かる警告を出す(入れ済みなら起動は続ける)");
+        mockMode = "GH_LIMIT";
+        r = run(g1);
+        mockMode = "";
+        check("回数制限の警告・残り 0/60", r.log().contains("GitHub の回数制限に当たりました") && r.log().contains("HTTP 403")
+                && r.log().contains("残り 0/60 回"));
+        check("入れ済みの NeoMods のまま true", r.ok() && r.log().contains("今の版のまま"));
 
         System.out.println("T15: サーバー停止(オフライン)");
         server.stop(0);
