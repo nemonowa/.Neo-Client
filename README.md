@@ -22,7 +22,7 @@ Minecraft の公式ランチャーのインストール一覧に「.Neo-Client�
 
 ```text
 Name     : .Neo-Client
-Version  : 1.0
+Version  : 1.1
 Requires : Minecraft 26.3 / Java 25 / 公式ランチャー
 Platform : Windows / macOS / Linux
 Loader   : Fabric Loader 0.19.5
@@ -88,7 +88,7 @@ Author   : argonaute_nemo
 
 自分でビルドする場合（JDK 21 以上）：
 
-Windows では `build.cmd` を実行すると、コンパイル・テスト・`neoclient.jar` の作成・`.Neo-Client.json` の sha1 とサイズの更新までまとめて行う（新しいタグでリリースする時は `build.ps1 -Version 1.1`）。手で行う場合（macOS・Linux。パスに空白が無い所で）：
+Windows では `build.cmd` を実行すると、コンパイル・テスト・`neoclient.jar` の作成・`.Neo-Client.json` の sha1 とサイズの更新までまとめて行う（新しい版を出す時は `build.ps1 -Version 1.2` のように版を付ける）。手で行う場合（macOS・Linux。パスに空白が無い所で）：
 
 ```text
 javac --release 21 -encoding UTF-8 -d out $(find src -name "*.java")
